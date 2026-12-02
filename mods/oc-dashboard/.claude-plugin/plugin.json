@@ -1,0 +1,6 @@
+{
+  "name": "oc-dashboard",
+  "version": "0.1.0",
+  "description": "A pane beside the chat for the worker daemon: every provider, its threads and what they are doing. Opens with /oc.",
+  "types": "./types/index.d.ts"
+}

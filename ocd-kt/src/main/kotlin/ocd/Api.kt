@@ -21,17 +21,35 @@ object Api {
     fun snapshot(): JsonObject = buildJsonObject {
         val us = Runner.statusJson()
         put("ok", true); put("pid", ProcessHandle.current().pid()); put("uptimeS", (System.currentTimeMillis() - started) / 1000); put("shadow", Cfg.SHADOW); put("maxrun", Cfg.MAXRUN)
-        put("running", Runner.live().size)                                   // slots in use (live units)
-        put("generating", us.count { it.jsonObject["running"]?.jsonPrimitive?.boolean == true })   // units generating right now
+        val ext = Ext.unitsJson()
+        put("running", Runner.live().size + ext.size)                        // slots in use (live units)
+        put("generating", us.count { it.jsonObject["running"]?.jsonPrimitive?.boolean == true } + ext.size)   // units generating right now
+        put("providers", providersJson())
+        Checklist.counts().let { c -> put("checklist", buildJsonObject { put("done", c.done); put("open", c.open) }) }
+        if (!Cfg.SHADOW) put("tickOwner", "ocd")                              // tools that write the checklist ask us instead (tools/checklist_status.py, overnight_check.py)
+        put("tick", buildJsonObject { put("running", Ticker.running); Ticker.last?.let { r -> put("at", r.at); put("ticked", r.ticked.size); put("failing", r.failed.size); put("needLook", r.review.size) } })
         put("groups", Tasks.statusJson())
-        put("units", us); put("queue", buildJsonArray { Store.queue().forEach { add(it.name) } }); put("keys", Pool.summary())
+        put("units", JsonArray(us.map { u -> val o = u.jsonObject; val zen = Cfg.armOf(o.str("name") ?: "") == "zen"
+            JsonObject(o + mapOf("provider" to JsonPrimitive(if (zen) "zen" else "kilo"), "model" to JsonPrimitive(Cfg.modelFor(o.str("name") ?: "").id))) } + ext))
+        put("queue", buildJsonArray { Store.queue().forEach { add(it.name) } }); put("keys", Pool.summary())
         put("journal", journalJson(15))
+    }
+    /** one row per backend, opencode's two first: what the dashboard shows */
+    private fun providersJson(): JsonArray = buildJsonArray {
+        val live = Runner.live(); val zen = live.count { Cfg.armOf(it.name) == "zen" }; val keys = Pool.summary()
+        add(buildJsonObject { put("id", "kilo"); put("title", "Kilo"); put("state", if (Cfg.zenOnly) "off" else if (Pool.paused) "out" else "ok"); put("running", live.size - zen); put("target", Cfg.MAXRUN); put("max", Cfg.MAXRUN); put("model", Cfg.MODEL.id)
+            if (Pool.paused) put("note", "every key is cooling, re-probing") else (keys["keys"] as? JsonArray)?.let { k -> put("note", "${k.count { it.jsonObject.long("last_status") == 200L }} keys answered the last probe") } })
+        add(buildJsonObject { put("id", "zen"); put("title", "OpenCode Zen"); put("state", if (Cfg.zenOnly) { if (Pool.paused) "out" else "ok" } else if (Cfg.ZEN_THREADS == 0) "off" else if (!Cfg.zenOn || Pool.zenPaused) "out" else "ok")
+            put("running", zen); put("target", if (Cfg.zenOnly) Cfg.MAXRUN else if (Cfg.zenOn) Cfg.ZEN_THREADS else 0); put("max", if (Cfg.zenOnly) Cfg.MAXRUN else Cfg.ZEN_THREADS); put("model", Cfg.ZEN_MODEL.id)
+            if (!Cfg.zenOn) put("note", "every Zen key is used up") else if (Pool.zenPaused) put("note", "waiting out a limit") })
+        Ext.providersJson().forEach { add(it) }
     }
     private fun journalJson(n: Int) = buildJsonArray { Store.recentJournal(n).forEach { add(buildJsonObject { put("seq", it.seq); put("ts", it.ts); put("kind", it.kind); put("unit", it.unit); put("detail", it.detail) }) } }
 
     /** one entry point for every operator command, whatever transport it arrived on */
     suspend fun command(unit: String, text: String): JsonObject {
         if (Regex("^!drop(?!\\w)").containsMatchIn(text)) { Sched.drop(unit); return buildJsonObject { put("ok", true); put("dropped", unit) } }
+        if (Ext.nudge(unit, text)) return buildJsonObject { put("ok", true); put("external", unit) }
         if (Tasks.has(unit)) { Tasks.nudge(unit, text); return buildJsonObject { put("ok", true); put("task", unit) } }
         Runner.nudge(unit, text); return buildJsonObject { put("ok", true) }
     }
@@ -64,7 +82,31 @@ object Api {
                     }
                 }
                 post && path == "/kick" -> { Runner.resetCounters(); scope.launch { Runner.reconcile(); Sched.pump() }; x.json(buildJsonObject { put("ok", true) }) }
-                post && path == "/rotate" -> { scope.launch { Pool.onQuota("operator request", true) }; x.json(buildJsonObject { put("ok", true) }) }
+                post && path == "/provider" -> {
+                    val b = runCatching { JSON.parseToJsonElement(x.requestBody.readBytes().toString(Charsets.UTF_8)).jsonObject }.getOrNull()
+                    val ok = b?.str("id")?.let { Ext.configure(it, (b["enabled"] as? JsonPrimitive)?.booleanOrNull, b.long("max")?.toInt()) } ?: false
+                    x.json(buildJsonObject { put("ok", ok); if (!ok) put("error", "id must be an external provider") }, if (ok) 200 else 400)
+                }
+                path == "/tick" -> {
+                    // POST runs a pass now and answers with its report (can take minutes: every new report is compiled); GET returns the last one
+                    if (post && Cfg.SHADOW) x.json(buildJsonObject { put("error", "shadow mode does not tick") }, 400)
+                    else {
+                        val r = if (post) runBlocking { Ticker.pass(asked = true) } else Ticker.last
+                        if (r == null) x.json(buildJsonObject { put("error", "no pass yet") }, 404)
+                        else x.json(buildJsonObject { put("ok", true); put("at", r.at); put("ticked", JsonArray(r.ticked.map { JsonPrimitive(it) })); put("failed", JsonArray(r.failed.map { JsonPrimitive(it) })); put("review", JsonArray(r.review.map { JsonPrimitive(it) })); put("report", r.text) })
+                    }
+                }
+                post && path == "/checklist" -> {                               // record reviews + recompute the STATUS block: {"note": "...", "reviewed": ["U-E..."]}
+                    val b = runCatching { JSON.parseToJsonElement(x.requestBody.readBytes().toString(Charsets.UTF_8)).jsonObject }.getOrNull()
+                    if (b == null || Cfg.SHADOW) x.json(buildJsonObject { put("error", if (b == null) "json body required" else "shadow mode does not write") }, 400)
+                    else {
+                        val reviewed = b.arr("reviewed")?.mapNotNull { (it as? JsonPrimitive)?.content } ?: emptyList()
+                        val line = runBlocking { Checklist.update(b.str("note"), reviewed) }
+                        if (reviewed.isNotEmpty()) Bus.emit(BusEvent.ReviewRecorded)
+                        x.json(buildJsonObject { put("ok", true); put("line", line) })
+                    }
+                }
+                post && path == "/rotate" ->{ scope.launch { Pool.onQuota("operator request", true) }; x.json(buildJsonObject { put("ok", true) }) }
                 post && path == "/review" -> { Bus.emit(BusEvent.ReviewRecorded); x.json(buildJsonObject { put("ok", true) }) }
                 path == "/events" -> {                                          // SSE of the bus
                     x.responseHeaders.add("content-type", "text/event-stream"); x.sendResponseHeaders(200, 0)
@@ -85,7 +127,8 @@ object Api {
     private fun atomic(f: File, text: String) { val t = File(f.path + ".tmp"); t.writeText(text); Files.move(t.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING) }
     private fun writeMirrors() {
         try {
-            atomic(File(Cfg.DIR, "keeper-units.json"), buildJsonArray { Runner.live().forEach { u -> add(buildJsonObject { put("id", u.id); put("name", u.name); put("file", u.file.path.replace('\\', '/')) }) } }.toString())
+            atomic(File(Cfg.DIR, "keeper-units.json"), buildJsonArray { Runner.live().forEach { u -> add(buildJsonObject { put("id", u.id); put("name", u.name); put("file", u.file.path.replace('\\', '/')) }) }
+                Ext.workers.values.forEach { w -> add(buildJsonObject { put("id", "ext_${w.provider}_${w.name}"); put("name", w.name); put("file", w.file.path.replace('\\', '/')) }) } }.toString())
             atomic(File(Cfg.DIR, "keeper-queue.json"), buildJsonArray { Store.queue().forEach { r -> add(buildJsonObject { put("id", r.id); put("name", r.name); put("file", r.file); put("promptFile", r.promptFile) }) } }.toString())
             File(Cfg.DIR, "watchdog-status.json").writeText(buildJsonObject { put("at", java.time.Instant.now().toString()); put("running", Runner.live().size); put("target", Cfg.MAXRUN); put("cores", Runner.live().size); put("quota", 0); put("zeroTps", 0); put("by", "ocd-kt") }.toString())
         } catch (e: Exception) { Log.log("mirror write failed", e.toString().take(80)) }

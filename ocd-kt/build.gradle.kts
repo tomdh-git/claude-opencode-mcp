@@ -15,6 +15,14 @@ dependencies {
 
 kotlin { jvmToolchain(17) }
 
+// classpath of the parity harness (parity/parity.py): compiles the classes without rebuilding the installed daemon jar
+tasks.register("parityClasspath") {
+    dependsOn("testClasses")
+    val cp = sourceSets["test"].runtimeClasspath
+    val out = layout.buildDirectory.file("parity.classpath")
+    doLast { out.get().asFile.writeText(cp.asPath) }
+}
+
 application {
     mainClass.set("ocd.MainKt")
     applicationName = "ocd"

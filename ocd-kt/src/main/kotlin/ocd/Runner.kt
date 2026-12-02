@@ -21,6 +21,8 @@ class UnitRun(val id: String, val name: String, val file: File) {
     @Volatile var consFail = 0
     @Volatile var toolFails = 0
     @Volatile var lastTool = ""
+    @Volatile var doing = "working"
+    @Volatile var onFile = ""
     @Volatile var lastEv = System.currentTimeMillis()
     @Volatile var lastAct = System.currentTimeMillis()
     @Volatile var lastSend = 0L
@@ -134,7 +136,7 @@ object Runner {
     suspend fun handle(u: UnitRun, why: String) {
         if (u.done) return
         if (Repo.isDone(u.file)) { if (!doneGate(u) || u.done) return; finish(u); return }
-        if (Pool.paused) { Log.log(u.name, "paused: all keys cooling"); return }
+        if (Pool.pausedFor(u.name)) { Log.log(u.name, "paused: keys cooling"); return }
         if (!u.lock.tryLock()) { u.again = true; return }
         try {
             val wait = maxOf(u.retryAt, u.lastSend + Cfg.MIN_GAP_MS) - now()
@@ -174,7 +176,7 @@ object Runner {
         ours[sid] = ok; return ok
     }
     suspend fun interruptAll() {
-        for (u in live()) { u.stopping = true; OpenCode.act("interrupt ${u.id}") { OpenCode.interrupt(u.id) }; u.running = false; scope.launch { delay(5000); u.stopping = false } }
+        for (u in live().filter { Cfg.zenOnly || it.name !in Cfg.zenNames }) { u.stopping = true; OpenCode.act("interrupt ${u.id}") { OpenCode.interrupt(u.id) }; u.running = false; scope.launch { delay(5000); u.stopping = false } }
         delay(2500); Log.log("interrupted all unit chats")
     }
     fun onBus(e: BusEvent) {
@@ -197,6 +199,13 @@ object Runner {
         if (e is OcEvent.Activity) {
             if (u == null) return
             u.lastAct = now()
+            when {
+                e.type.startsWith("session.reasoning.") -> u.doing = "thinking"
+                e.type.startsWith("session.text.") -> u.doing = "replying"
+                e.type == "session.tool.input.started" -> u.doing = "preparing a tool call"
+                e.type == "session.step.streamed" || e.type == "session.step.first-token" -> {}
+                e.type == "session.tool.called" -> e.data.sub("input")?.let { val (what, file) = Doing.describe(it); u.doing = what; if (file.isNotEmpty()) u.onFile = file }
+            }
             when (e.type) {
                 "session.step.ended" -> { u.intAuto = 0; u.stallKicks = 0; u.consFail = 0; u.retryAt = 0 }
                 "session.tool.success" -> u.toolFails = 0
@@ -207,11 +216,11 @@ object Runner {
         }
         val who = u?.name ?: (e.sessionId ?: "global")
         when (e) {
-            is OcEvent.StepStarted -> if (u != null) { u.running = true; u.lastAct = now() }
+            is OcEvent.StepStarted -> if (u != null) { u.running = true; u.lastAct = now(); u.doing = "waiting for the model" }
             is OcEvent.ExecutionSucceeded -> if (u != null) { u.running = false; u.consFail = 0; u.intAuto = 0; u.stallKicks = 0; scope.launch { handle(u, "succeeded") }; sweep("slot free") }
             is OcEvent.ExecutionFailed -> if (u != null) {
                 u.running = false; Log.note("EXECUTION-FAILED", who, short(e))
-                if (e.isQuota) Pool.onQuota("execution failed: quota")
+                if (e.isQuota) Pool.onQuota("execution failed: quota " + e.data.toString(), unit = u.name)
                 if (e.errorType == "provider.no-route") runCatching { OpenCode.act("switchModel") { OpenCode.switchModel(u.id, Cfg.modelFor(u.name)) }; Log.note("MODEL-RESET", who, "no-route -> ${Cfg.modelFor(u.name).id}") }
                 val n = ++u.consFail
                 if (n >= Cfg.FAIL_ROTATE && !e.isQuota && !e.isProviderOutage) { scope.launch { rotate(u, "$n failed executions in a row (${e.errorType})") }; return }
@@ -224,7 +233,7 @@ object Runner {
                 if (!Repo.isDone(u.file) && n <= 3) { Log.note("INTERRUPTED", who, "auto-continuing ($n/3)"); scope.launch { handle(u, "interrupted") } }
                 else Log.note("INTERRUPTED", who, if (Repo.isDone(u.file)) "file is DONE, nothing to continue" else "3 auto-continues used, the 30 s reconcile decides")
             }
-            is OcEvent.RetryScheduled -> if (u != null) { Log.note("RETRY", who, short(e)); if (e.isQuota) scope.launch { Pool.onQuota("retry scheduled: quota") } }
+            is OcEvent.RetryScheduled -> if (u != null) { Log.note("RETRY", who, short(e)); if (e.isQuota) scope.launch { Pool.onQuota("retry scheduled: quota " + e.data.toString(), unit = u.name) } }
             is OcEvent.BudgetLimit -> { Log.note("BUDGET-LIMIT", "global", e.type + " " + short(e)); scope.launch { Pool.onQuota(e.type) } }
             is OcEvent.FormCreated -> { val f = e.data.sub("form"); val sid = e.sessionId; if (sid != null && isOurs(sid)) cancelForm(sid, f?.str("id") ?: "", f?.str("title") ?: f.toString()) else Log.note("FORM", who, "form in a session that is not a unit's (left alone) " + f.toString().take(120)) }
             is OcEvent.PermissionAsked -> { val sid = e.sessionId; if (sid != null && isOurs(sid)) rejectPermission(sid, e.data.str("id") ?: e.data.str("requestID") ?: "") else Log.note("PERMISSION", who, "request in a session that is not a unit's (left alone)") }
@@ -260,7 +269,7 @@ object Runner {
                 u.running = s.generating
                 if (s.generating) {
                     val lastReal = maxOf(u.lastAct, Repo.mtime(u.file))                      // model activity, or the progress file written by a tool call
-                    if (!Pool.paused && !u.stopping && now() - lastReal > Cfg.STALL_MS) {
+                    if (!Pool.pausedFor(u.name) && !u.stopping && now() - lastReal > Cfg.STALL_MS) {
                         val n = ++u.stallKicks; u.lastAct = now()
                         Log.note("STALL", u.name, "no model activity and no file write for ${Cfg.STALL_MS / 1000}s+ (kick $n)")
                         if (n >= 3) { rotate(u, "stalled $n times"); continue }
@@ -296,6 +305,7 @@ object Runner {
         for (u in units.values) add(buildJsonObject {
             put("name", u.name); put("id", u.id); put("running", u.running); put("busy", u.lock.isLocked); put("done", u.done); put("stuck", false)
             put("idleS", (now() - u.lastEv) / 1000); put("actIdleS", (now() - maxOf(u.lastAct, Repo.mtime(u.file))) / 1000)
+            put("doing", if (u.running) u.doing else "between turns"); put("file", u.onFile)
             put("noProg", u.noProg); put("stallKicks", u.stallKicks); put("consFail", u.consFail); put("ctxK", u.ctx / 1000); put("rotations", rotationCount(u.name))
         })
     }

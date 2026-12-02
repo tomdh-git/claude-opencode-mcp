@@ -30,8 +30,23 @@ object Cfg {
     /** A/B arm "zen": OpenCode Zen free model (no key of ours; provider id "opencode"); a share of singles, taken from the low end of the hash range before the fast arm. 0 = off. */
     val ARM_ZEN_PCT: Int = envLong("ARM_ZEN_PCT", 0).toInt()
     val ZEN_MODEL = ModelRef("deepseek-v4.1-flash-free", "opencode")
-    fun armOf(name: String): String { if (!SINGLE.matches(name)) return "control"; val h = Math.floorMod(name.hashCode(), 100); return if (h < ARM_ZEN_PCT) "zen" else if (ARM_FAST_PCT > 0 && h < ARM_ZEN_PCT + ARM_FAST_PCT) "fast" else "control" }
+    /** ZEN_ONLY=1: start in Zen-first mode: every session runs on ZEN_MODEL and the Kilo key pool is ignored until Zen's quota is used up; then Pool flips this off and the daemon runs on Kilo. */
+    @Volatile var zenOnly: Boolean = env("ZEN_ONLY") == "1"
+    /** ZEN_THREADS=n: n extra slots on Zen beside the MAXRUN Kilo units, until every Zen key is used up (zenOn false). The unit names on Zen are kept on disk. */
+    val ZEN_THREADS: Int = envLong("ZEN_THREADS", 0).toInt()
+    @Volatile var zenOn: Boolean = true
+    private val zenFile = File(DIR, "ocd-zen-units.txt")
+    val zenNames: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply { runCatching { addAll(zenFile.readLines().filter { it.isNotBlank() }) } }
+    @Synchronized fun setZen(name: String, on: Boolean) { if (if (on) zenNames.add(name) else zenNames.remove(name)) runCatching { zenFile.writeText(zenNames.joinToString("\n")) } }
+    fun armOf(name: String): String { if (zenOnly || name in zenNames) return "zen"; if (!SINGLE.matches(name)) return "control"; val h = Math.floorMod(name.hashCode(), 100); return if (h < ARM_ZEN_PCT) "zen" else if (ARM_FAST_PCT > 0 && h < ARM_ZEN_PCT + ARM_FAST_PCT) "fast" else "control" }
     fun modelFor(name: String): ModelRef = when (armOf(name)) { "zen" -> ZEN_MODEL; "fast" -> FAST_MODEL; else -> MODEL }
+    /** tick a finished unit's item as soon as it finishes (0 = only when a pass is asked for) */
+    val AUTO_TICK: Boolean = env("AUTO_TICK") != "0"
+    /** full tick pass over every finished report, this often (0 = off) */
+    val TICK_EVERY_MS: Long = envLong("TICK_EVERY_S", 600) * 1000
+    /** gate runs (MSVC compiles) at once */
+    val GATE_PAR: Int = envLong("GATE_PAR", 2).toInt().coerceAtLeast(1)
+    val GATE_TIMEOUT_MS: Long = envLong("GATE_TIMEOUT_S", 1200) * 1000
     const val KILO_PROVIDER = "kilo"
     val HOME: File = File(System.getProperty("user.home"))
 
@@ -178,7 +193,8 @@ object Repo {
     private val DONE = Regex("^\\s*[-:*]?\\s*(DONE\\b|unit complete|all (steps )?(complete|done))", RegexOption.IGNORE_CASE)
     fun isDone(f: File): Boolean = try { NEXT.find(f.readText())?.groupValues?.get(1)?.let { DONE.containsMatchIn(it) } ?: false } catch (_: Exception) { false }
     fun mtime(f: File): Long = f.lastModified()
-    fun openItems(): Set<String> = try { Regex("^- \\[ \\] (\\S+) ", RegexOption.MULTILINE).findAll(File(Cfg.REPO, "docs/RENDER_CHECKLIST.md").readText()).map { "U-E" + it.groupValues[1] }.toSet() } catch (_: Exception) { emptySet() }
+    /** unit names (U-E<id>) whose checklist item is open */
+    fun openItems(): Set<String> = Checklist.openIds().mapTo(HashSet()) { "U-E$it" }
     fun hintFile(name: String) = File(Cfg.PROG, "hints/" + name.removePrefix("U-E") + ".txt")
     private fun count(f: File, name: String) = try { f.readLines().count { it.trim() == name } } catch (_: Exception) { 0 }
     /** unit start: archive the previous output of this item to oc_<name>_rN.md and consume the review that covered it (append-only files, see tools/nextitems.py) */
@@ -191,11 +207,24 @@ object Repo {
     }
 }
 
+/** one finished process; `code` null = it could not start or was killed at the time limit */
+data class ProcResult(val out: String, val err: String, val code: Int?)
+
+/** a process in the repo, with what every tool of ours expects: UTF-8, and OCD_DIRECT (a tool we start writes the checklist itself instead of asking us to) */
+private fun tool(cmd: List<String>) = ProcessBuilder(cmd).directory(Cfg.REPO).also { it.environment()["PYTHONUTF8"] = "1"; it.environment()["OCD_DIRECT"] = "1"; it.environment()["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true" }   // agy's background updater opens its own console window
+
+/** run a repo tool to completion (no time limit when `timeoutMs` is 0) */
+fun exec(cmd: List<String>, timeoutMs: Long = 0): ProcResult = try {
+    val p = tool(cmd).start(); p.outputStream.close()
+    fun drain(s: java.io.InputStream, into: java.io.ByteArrayOutputStream) = Thread { runCatching { s.copyTo(into) } }.also { it.isDaemon = true; it.start() }
+    val out = java.io.ByteArrayOutputStream(); val err = java.io.ByteArrayOutputStream()
+    val readers = listOf(drain(p.inputStream, out), drain(p.errorStream, err))
+    val done = if (timeoutMs <= 0) { p.waitFor(); true } else p.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+    if (!done) { p.descendants().forEach { it.destroyForcibly() }; p.destroyForcibly() }
+    readers.forEach { it.join(if (done) 10_000 else 2_000) }
+    ProcResult(TextFile.newlines(out.toString("UTF-8")), TextFile.newlines(err.toString("UTF-8")), if (done) p.exitValue() else null)
+} catch (e: Exception) { ProcResult("", e.toString(), null) }
+
 /** run a python tool of the repo, return stdout + exit code */
-fun py(vararg args: String): Pair<String, Int?> = try {
-    val pb = ProcessBuilder(listOf("python") + args).directory(Cfg.REPO).redirectErrorStream(false); pb.environment()["PYTHONUTF8"] = "1"
-    val p = pb.start(); p.outputStream.close()
-    val err = Thread { p.errorStream.readBytes() }.also { it.isDaemon = true; it.start() }
-    val out = p.inputStream.readBytes().toString(Charsets.UTF_8); val code = p.waitFor(); err.join(2000); out to code
-} catch (e: Exception) { "" to null }
-fun pyDetached(vararg args: String) { try { val pb = ProcessBuilder(listOf("python") + args).directory(Cfg.REPO).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD); pb.environment()["PYTHONUTF8"] = "1"; pb.start().outputStream.close() } catch (_: Exception) {} }
+fun py(vararg args: String): Pair<String, Int?> = exec(listOf("python") + args).let { it.out to it.code }
+fun pyDetached(vararg args: String) { try { tool(listOf("python") + args).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start().outputStream.close() } catch (_: Exception) {} }
